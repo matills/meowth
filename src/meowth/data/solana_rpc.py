@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -94,23 +95,46 @@ class OnChainTokenInspector:
         rpc_url: str,
         client: httpx.AsyncClient | None = None,
         timeout_seconds: float = 10.0,
+        max_retries: int = 3,
+        retry_base_delay_seconds: float = 1.5,
     ) -> None:
         self.rpc_url = rpc_url
         self._client = client
         self._owns_client = client is None
         self._timeout = timeout_seconds
+        self._max_retries = max_retries
+        self._retry_base_delay = retry_base_delay_seconds
 
     async def _rpc_call(self, method: str, params: list[object]) -> dict:
         client = self._client or httpx.AsyncClient(timeout=self._timeout)
+        last_exc: Exception | None = None
         try:
-            resp = await client.post(
-                self.rpc_url,
-                json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        except httpx.HTTPError as exc:
-            raise OnChainInspectionError(f"RPC {method} failed: {exc}") from exc
+            for attempt in range(self._max_retries + 1):
+                try:
+                    resp = await client.post(
+                        self.rpc_url,
+                        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                    )
+                    if resp.status_code == 429 and attempt < self._max_retries:
+                        if self._owns_client:
+                            await asyncio.sleep(self._retry_base_delay * (2**attempt))
+                        continue
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    break
+                except httpx.HTTPError as exc:
+                    last_exc = exc
+                    if (
+                        isinstance(exc, httpx.HTTPStatusError)
+                        and exc.response.status_code == 429
+                        and attempt < self._max_retries
+                    ):
+                        if self._owns_client:
+                            await asyncio.sleep(self._retry_base_delay * (2**attempt))
+                        continue
+                    raise OnChainInspectionError(f"RPC {method} failed: {exc}") from exc
+            else:
+                raise OnChainInspectionError(f"RPC {method} failed: {last_exc}") from last_exc
         finally:
             if self._owns_client:
                 await client.aclose()
@@ -145,8 +169,16 @@ class OnChainTokenInspector:
         largest_accounts: dict[str, float] = {}
 
         if total_supply > 0:
-            largest_res = await self._rpc_call("getTokenLargestAccounts", [mint])
-            accounts = largest_res.get("value") or []
+            try:
+                largest_res = await self._rpc_call("getTokenLargestAccounts", [mint])
+                accounts = largest_res.get("value") or []
+            except OnChainInspectionError as exc:
+                # Public Solana RPC aggressively rate-limits getTokenLargestAccounts (HTTP 429);
+                # degrade gracefully so mint/freeze + RugCheck + Jupiter checks can still proceed.
+                if "429" in str(exc):
+                    accounts = []
+                else:
+                    raise
             if isinstance(accounts, list) and accounts:
                 amounts: list[float] = []
                 for idx, item in enumerate(accounts):

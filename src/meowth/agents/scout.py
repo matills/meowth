@@ -210,7 +210,19 @@ class ScoutAgent:
 
         # 6. Optional RugCheck verification (rugged flag, score threshold, creator wallet)
         rc_report = await self._fetch_rugcheck_optional(pair.mint)
+        effective_top10 = security.top10_holders_pct
         if rc_report is not None:
+            if effective_top10 is None and rc_report.top_holders_pct is not None:
+                effective_top10 = rc_report.top_holders_pct
+                if effective_top10 > self.max_top10_pct:
+                    return None, self._reject(
+                        pair.mint,
+                        (
+                            f"RECHAZADA: top holders (RugCheck) concentran "
+                            f"{effective_top10:.1%}, límite {self.max_top10_pct:.1%}"
+                        ),
+                        {"top10_holders_pct": effective_top10},
+                    )
             if rc_report.rugged:
                 return None, self._reject(
                     pair.mint,
@@ -284,7 +296,7 @@ class ScoutAgent:
             mint_authority_revoked=True,
             freeze_authority_revoked=True,
             top_holder_pct=security.top_holder_pct,
-            top10_holders_pct=security.top10_holders_pct,
+            top10_holders_pct=effective_top10,
             dev_wallet=rc_report.creator_wallet if rc_report is not None else None,
             rugcheck_score=rc_report.score if rc_report is not None else None,
             bundle_pct=bundle_pct,
