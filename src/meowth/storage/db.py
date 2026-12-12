@@ -10,9 +10,12 @@ from pathlib import Path
 import duckdb
 
 from meowth.models import (
+    AdaptationRecord,
     Candle,
     EquitySnapshot,
     LLMCallRecord,
+    PositionSnapshotRecord,
+    PostMortemRecord,
     Rejection,
     Signal,
     Tick,
@@ -31,6 +34,9 @@ TABLES_TO_BACKUP = (
     "llm_calls",
     "equity_curve",
     "system_state",
+    "post_mortems",
+    "position_snapshots",
+    "adaptations",
 )
 
 
@@ -51,9 +57,21 @@ class TradingDatabase:
         sql = SCHEMA_PATH.read_text(encoding="utf-8")
         with self._lock:
             self._conn.execute(sql)
-            # Safe migration for databases created before decimals column existed
+            # Safe migrations for databases created before newer columns existed
             self._conn.execute(
                 "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS decimals INTEGER DEFAULT 6"
+            )
+            self._conn.execute(
+                "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS top10_holders_pct DOUBLE"
+            )
+            self._conn.execute(
+                "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS rugcheck_score INTEGER"
+            )
+            self._conn.execute(
+                "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS bundle_pct DOUBLE"
+            )
+            self._conn.execute(
+                "ALTER TABLE tokens ADD COLUMN IF NOT EXISTS smart_wallet_hits INTEGER DEFAULT 0"
             )
 
     def close(self) -> None:
@@ -75,8 +93,9 @@ class TradingDatabase:
                 INSERT INTO tokens (
                     mint, symbol, name, decimals, pool_address, dex, created_at,
                     liquidity_usd, mint_authority_revoked, freeze_authority_revoked,
-                    top_holder_pct, dev_wallet, status, first_seen_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    top_holder_pct, top10_holders_pct, dev_wallet, rugcheck_score,
+                    bundle_pct, smart_wallet_hits, status, first_seen_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (mint) DO UPDATE SET
                     symbol = excluded.symbol,
                     name = excluded.name,
@@ -88,7 +107,13 @@ class TradingDatabase:
                     mint_authority_revoked = excluded.mint_authority_revoked,
                     freeze_authority_revoked = excluded.freeze_authority_revoked,
                     top_holder_pct = excluded.top_holder_pct,
+                    top10_holders_pct = COALESCE(
+                        excluded.top10_holders_pct, tokens.top10_holders_pct
+                    ),
                     dev_wallet = COALESCE(excluded.dev_wallet, tokens.dev_wallet),
+                    rugcheck_score = COALESCE(excluded.rugcheck_score, tokens.rugcheck_score),
+                    bundle_pct = COALESCE(excluded.bundle_pct, tokens.bundle_pct),
+                    smart_wallet_hits = excluded.smart_wallet_hits,
                     status = excluded.status,
                     updated_at = excluded.updated_at
                 """,
@@ -104,7 +129,11 @@ class TradingDatabase:
                     token.mint_authority_revoked,
                     token.freeze_authority_revoked,
                     token.top_holder_pct,
+                    token.top10_holders_pct,
                     token.dev_wallet,
+                    token.rugcheck_score,
+                    token.bundle_pct,
+                    token.smart_wallet_hits,
                     token.status,
                     token.first_seen_at,
                     token.updated_at,
@@ -126,6 +155,47 @@ class TradingDatabase:
             return val if val.tzinfo is not None else val.replace(tzinfo=UTC)
         return datetime.fromisoformat(str(val))
 
+    def _row_to_token(self, r: tuple) -> TokenCandidate:
+        return TokenCandidate(
+            mint=r[0],
+            symbol=r[1],
+            name=r[2] or "",
+            decimals=int(r[3]),
+            pool_address=r[4] or "",
+            dex=r[5] or "",
+            created_at=self._as_utc(r[6]),
+            liquidity_usd=float(r[7] or 0.0),
+            mint_authority_revoked=bool(r[8]),
+            freeze_authority_revoked=bool(r[9]),
+            top_holder_pct=float(r[10]) if r[10] is not None else None,
+            top10_holders_pct=float(r[11]) if r[11] is not None else None,
+            dev_wallet=r[12],
+            rugcheck_score=int(r[13]) if r[13] is not None else None,
+            bundle_pct=float(r[14]) if r[14] is not None else None,
+            smart_wallet_hits=int(r[15] or 0),
+            status=r[16],
+            first_seen_at=self._as_utc(r[17]) or datetime.now(UTC),
+            updated_at=self._as_utc(r[18]) or datetime.now(UTC),
+        )
+
+    def get_token(self, mint: str) -> TokenCandidate | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT mint, symbol, name, COALESCE(decimals, 6), pool_address, dex,
+                       CAST(created_at AS TIMESTAMP),
+                       liquidity_usd, mint_authority_revoked, freeze_authority_revoked,
+                       top_holder_pct, top10_holders_pct, dev_wallet, rugcheck_score,
+                       bundle_pct, COALESCE(smart_wallet_hits, 0), status,
+                       CAST(first_seen_at AS TIMESTAMP),
+                       CAST(updated_at AS TIMESTAMP)
+                FROM tokens
+                WHERE mint = ?
+                """,
+                [mint],
+            ).fetchone()
+        return self._row_to_token(row) if row is not None else None
+
     def get_approved_tokens(self) -> list[TokenCandidate]:
         with self._lock:
             rows = self._conn.execute(
@@ -133,7 +203,8 @@ class TradingDatabase:
                 SELECT mint, symbol, name, COALESCE(decimals, 6), pool_address, dex,
                        CAST(created_at AS TIMESTAMP),
                        liquidity_usd, mint_authority_revoked, freeze_authority_revoked,
-                       top_holder_pct, dev_wallet, status,
+                       top_holder_pct, top10_holders_pct, dev_wallet, rugcheck_score,
+                       bundle_pct, COALESCE(smart_wallet_hits, 0), status,
                        CAST(first_seen_at AS TIMESTAMP),
                        CAST(updated_at AS TIMESTAMP)
                 FROM tokens
@@ -141,26 +212,7 @@ class TradingDatabase:
                 ORDER BY updated_at DESC
                 """
             ).fetchall()
-        return [
-            TokenCandidate(
-                mint=r[0],
-                symbol=r[1],
-                name=r[2] or "",
-                decimals=int(r[3]),
-                pool_address=r[4] or "",
-                dex=r[5] or "",
-                created_at=self._as_utc(r[6]),
-                liquidity_usd=float(r[7] or 0.0),
-                mint_authority_revoked=bool(r[8]),
-                freeze_authority_revoked=bool(r[9]),
-                top_holder_pct=float(r[10]) if r[10] is not None else None,
-                dev_wallet=r[11],
-                status=r[12],
-                first_seen_at=self._as_utc(r[13]) or datetime.now(UTC),
-                updated_at=self._as_utc(r[14]) or datetime.now(UTC),
-            )
-            for r in rows
-        ]
+        return [self._row_to_token(r) for r in rows]
 
     def get_recent_candles(
         self,
@@ -460,6 +512,188 @@ class TradingDatabase:
                 [target_day],
             ).fetchone()
             return float(row[0]) if row else 0.0
+
+    def get_total_llm_spend_usd(self) -> float:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM llm_calls"
+            ).fetchone()
+            return float(row[0]) if row else 0.0
+
+    # --- Post-Mortems & Position Snapshots ---
+
+    def insert_post_mortem(self, record: PostMortemRecord) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO post_mortems (
+                    post_mortem_id, ts, trade_id, mint, strategy_name,
+                    pnl_sol, pnl_pct, exit_reason, category, lesson, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    record.post_mortem_id,
+                    record.ts,
+                    record.trade_id,
+                    record.mint,
+                    record.strategy_name,
+                    record.pnl_sol,
+                    record.pnl_pct,
+                    record.exit_reason,
+                    record.category,
+                    record.lesson,
+                    json.dumps(record.metadata),
+                ],
+            )
+
+    def get_recent_post_mortems(self, limit: int = 25) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT post_mortem_id, CAST(ts AS TIMESTAMP), trade_id, mint,
+                       strategy_name, pnl_sol, pnl_pct, exit_reason, category,
+                       lesson, metadata_json
+                FROM post_mortems
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                [limit],
+            ).fetchall()
+        return [
+            {
+                "post_mortem_id": r[0],
+                "ts": (self._as_utc(r[1]) or datetime.now(UTC)).isoformat(),
+                "trade_id": r[2],
+                "mint": r[3],
+                "strategy_name": r[4],
+                "pnl_sol": float(r[5] or 0.0),
+                "pnl_pct": float(r[6] or 0.0),
+                "exit_reason": r[7],
+                "category": r[8],
+                "lesson": r[9],
+                "metadata": json.loads(r[10] or "{}"),
+            }
+            for r in rows
+        ]
+
+    def insert_position_snapshot(self, record: PositionSnapshotRecord) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO position_snapshots (
+                    snapshot_id, ts, mint, kind, total_supply, dev_wallet,
+                    dev_balance, liquidity_usd, top10_balances_json, dev_sent_to_cex
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    record.snapshot_id,
+                    record.ts,
+                    record.mint,
+                    record.kind,
+                    record.total_supply,
+                    record.dev_wallet,
+                    record.dev_balance,
+                    record.liquidity_usd,
+                    json.dumps(record.top10_balances),
+                    record.dev_sent_to_cex,
+                ],
+            )
+
+    def get_latest_position_snapshot(
+        self,
+        mint: str,
+        *,
+        kind: str | None = None,
+    ) -> PositionSnapshotRecord | None:
+        with self._lock:
+            if kind is not None:
+                row = self._conn.execute(
+                    """
+                    SELECT snapshot_id, CAST(ts AS TIMESTAMP), mint, kind, total_supply,
+                           dev_wallet, dev_balance, liquidity_usd, top10_balances_json,
+                           dev_sent_to_cex
+                    FROM position_snapshots
+                    WHERE mint = ? AND kind = ?
+                    ORDER BY ts DESC
+                    LIMIT 1
+                    """,
+                    [mint, kind],
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT snapshot_id, CAST(ts AS TIMESTAMP), mint, kind, total_supply,
+                           dev_wallet, dev_balance, liquidity_usd, top10_balances_json,
+                           dev_sent_to_cex
+                    FROM position_snapshots
+                    WHERE mint = ?
+                    ORDER BY ts DESC
+                    LIMIT 1
+                    """,
+                    [mint],
+                ).fetchone()
+        if row is None:
+            return None
+        return PositionSnapshotRecord(
+            snapshot_id=str(row[0]),
+            ts=self._as_utc(row[1]) or datetime.now(UTC),
+            mint=str(row[2]),
+            kind=str(row[3]),
+            total_supply=float(row[4] or 0.0),
+            dev_wallet=row[5],
+            dev_balance=float(row[6] or 0.0),
+            liquidity_usd=float(row[7] or 0.0),
+            top10_balances=json.loads(row[8] or "{}"),
+            dev_sent_to_cex=bool(row[9]),
+        )
+
+    # --- Self-Improvement Adaptations ---
+
+    def insert_adaptation(self, record: AdaptationRecord) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO adaptations (
+                    adaptation_id, ts, trigger, target, param, old_value, new_value, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    record.adaptation_id,
+                    record.ts,
+                    record.trigger,
+                    record.target,
+                    record.param,
+                    record.old_value,
+                    record.new_value,
+                    record.reason,
+                ],
+            )
+
+    def get_recent_adaptations(self, limit: int = 50) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT adaptation_id, CAST(ts AS TIMESTAMP), trigger, target,
+                       param, old_value, new_value, reason
+                FROM adaptations
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                [limit],
+            ).fetchall()
+        return [
+            {
+                "adaptation_id": r[0],
+                "ts": (self._as_utc(r[1]) or datetime.now(UTC)).isoformat(),
+                "trigger": r[2],
+                "target": r[3],
+                "param": r[4],
+                "old_value": r[5],
+                "new_value": r[6],
+                "reason": r[7],
+            }
+            for r in rows
+        ]
 
     def get_cached_llm_response(self, role: str, prompt_hash: str) -> str | None:
         with self._lock:

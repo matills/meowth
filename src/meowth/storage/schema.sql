@@ -13,7 +13,11 @@ CREATE TABLE IF NOT EXISTS tokens (
     mint_authority_revoked BOOLEAN DEFAULT FALSE,
     freeze_authority_revoked BOOLEAN DEFAULT FALSE,
     top_holder_pct DOUBLE,
+    top10_holders_pct DOUBLE,
     dev_wallet VARCHAR,
+    rugcheck_score INTEGER,
+    bundle_pct DOUBLE,
+    smart_wallet_hits INTEGER DEFAULT 0,
     status VARCHAR DEFAULT 'candidate',
     first_seen_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL
@@ -117,4 +121,42 @@ CREATE TABLE IF NOT EXISTS system_state (
     key VARCHAR PRIMARY KEY,
     value VARCHAR NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS post_mortems (
+    post_mortem_id VARCHAR PRIMARY KEY,
+    ts TIMESTAMPTZ NOT NULL,
+    trade_id VARCHAR,
+    mint VARCHAR NOT NULL,
+    strategy_name VARCHAR NOT NULL,
+    pnl_sol DOUBLE DEFAULT 0.0,
+    pnl_pct DOUBLE DEFAULT 0.0,
+    exit_reason VARCHAR NOT NULL,
+    category VARCHAR NOT NULL,
+    lesson VARCHAR NOT NULL,
+    metadata_json VARCHAR DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS position_snapshots (
+    snapshot_id VARCHAR PRIMARY KEY,
+    ts TIMESTAMPTZ NOT NULL,
+    mint VARCHAR NOT NULL,
+    kind VARCHAR NOT NULL,
+    total_supply DOUBLE DEFAULT 0.0,
+    dev_wallet VARCHAR,
+    dev_balance DOUBLE DEFAULT 0.0,
+    liquidity_usd DOUBLE DEFAULT 0.0,
+    top10_balances_json VARCHAR DEFAULT '{}',
+    dev_sent_to_cex BOOLEAN DEFAULT FALSE
+);
+
+CREATE TABLE IF NOT EXISTS adaptations (
+    adaptation_id VARCHAR PRIMARY KEY,
+    ts TIMESTAMPTZ NOT NULL,
+    trigger VARCHAR NOT NULL,
+    target VARCHAR NOT NULL,
+    param VARCHAR NOT NULL,
+    old_value VARCHAR NOT NULL,
+    new_value VARCHAR NOT NULL,
+    reason VARCHAR NOT NULL
 );

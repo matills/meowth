@@ -61,7 +61,11 @@ class TokenCandidate(BaseModel):
     mint_authority_revoked: bool = False
     freeze_authority_revoked: bool = False
     top_holder_pct: float | None = None
+    top10_holders_pct: float | None = None
     dev_wallet: str | None = None
+    rugcheck_score: int | None = None
+    bundle_pct: float | None = None
+    smart_wallet_hits: int = 0
     status: str = "candidate"
     first_seen_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
@@ -129,6 +133,7 @@ class OrderRequest(BaseModel):
     strategy_name: str
     reason: str
     max_slippage_bps: int = 200
+    sell_fraction: float = Field(default=1.0, gt=0.0, le=1.0)
     quote: Quote | None = None
 
 
@@ -180,3 +185,41 @@ class EquitySnapshot(BaseModel):
     sol_price_usd: float = 0.0
     drawdown_pct: float = 0.0
     open_positions: int = 0
+
+
+class PostMortemRecord(BaseModel):
+    post_mortem_id: str = Field(default_factory=new_id)
+    ts: datetime = Field(default_factory=utc_now)
+    trade_id: str | None = None
+    mint: str
+    strategy_name: str
+    pnl_sol: float = 0.0
+    pnl_pct: float = 0.0
+    exit_reason: str
+    category: str = "other"
+    lesson: str = ""
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class PositionSnapshotRecord(BaseModel):
+    snapshot_id: str = Field(default_factory=new_id)
+    ts: datetime = Field(default_factory=utc_now)
+    mint: str
+    kind: str = "entry"
+    total_supply: float = 0.0
+    dev_wallet: str | None = None
+    dev_balance: float = 0.0
+    liquidity_usd: float = 0.0
+    top10_balances: dict[str, float] = Field(default_factory=dict)
+    dev_sent_to_cex: bool = False
+
+
+class AdaptationRecord(BaseModel):
+    adaptation_id: str = Field(default_factory=new_id)
+    ts: datetime = Field(default_factory=utc_now)
+    trigger: str
+    target: str
+    param: str
+    old_value: str
+    new_value: str
+    reason: str
