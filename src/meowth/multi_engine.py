@@ -15,6 +15,7 @@ from meowth.markets.base import MarketDataProvider, MarketQuote
 from meowth.models import (
     EquitySnapshot,
     OrderRequest,
+    PostMortemRecord,
     Quote,
     Side,
     Timeframe,
@@ -22,6 +23,7 @@ from meowth.models import (
     TradeStatus,
 )
 from meowth.risk.manager import PortfolioState, RiskManager
+from meowth.risk.self_improver import SelfImprover
 from meowth.storage.db import TradingDatabase
 from meowth.strategies.base import Strategy
 
@@ -59,6 +61,7 @@ class MultiAssetEngine:
         risk: RiskManager,
         executor: MultiAssetPaperExecutor,
         notifier: TelegramNotifier | None = None,
+        self_improver: SelfImprover | None = None,
         timeframe: Timeframe = Timeframe.M5,
         stop_loss_pct: float = 0.02,
         trailing_activation_pct: float = 0.012,
@@ -77,6 +80,9 @@ class MultiAssetEngine:
         self.risk = risk
         self.executor = executor
         self.notifier = notifier
+        self.self_improver = self_improver or SelfImprover(
+            settings=settings, db=db, strategies=self.strategies
+        )
         self.timeframe = timeframe
         self.stop_loss_pct = stop_loss_pct
         self.trailing_activation_pct = trailing_activation_pct
@@ -205,8 +211,33 @@ class MultiAssetEngine:
                 if rec.status == TradeStatus.CLOSED:
                     self._open_pos.pop(symbol, None)
                     self._last_exit_at[symbol] = current
+                    pnl_val = rec.pnl_sol or 0.0
                     if rec.pnl_sol is not None:
                         self._daily_pnl_usd += rec.pnl_sol
+                    cat = (
+                        "stop_loss"
+                        if "stop_loss" in exit_reason.lower()
+                        else ("max_hold" if "max_hold" in exit_reason.lower() else "other")
+                    )
+                    if pnl_val < 0.0:
+                        self.db.insert_post_mortem(
+                            PostMortemRecord(
+                                ts=current,
+                                trade_id=rec.trade_id,
+                                mint=symbol,
+                                strategy_name=pos.strategy_name,
+                                pnl_sol=pnl_val,
+                                pnl_pct=rec.pnl_pct or 0.0,
+                                exit_reason=exit_reason,
+                                category=cat,
+                                lesson=(
+                                    f"Pérdida en {symbol} ({pos.strategy_name}): {exit_reason}"
+                                ),
+                            )
+                        )
+                    self.self_improver.record_closed_trade(
+                        rec, exit_reason=exit_reason, category=cat, now=current
+                    )
                     await self._notify(
                         f"SELL {symbol} ({quote.source}) | {exit_reason} | "
                         f"PnL: ${(rec.pnl_sol or 0.0):+.2f}"
@@ -228,6 +259,8 @@ class MultiAssetEngine:
             closed_candles = all_candles[:-1] if len(all_candles) > 1 else all_candles
             sig = None
             for strat in self.strategies:
+                if not self.self_improver.is_strategy_allowed(strat.name, now=current):
+                    continue
                 candidate_sig = strat.evaluate(symbol, closed_candles, has_open_position=False)
                 if candidate_sig is not None and candidate_sig.side == Side.BUY:
                     sig = candidate_sig

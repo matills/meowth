@@ -186,7 +186,11 @@ class PaperExecutor(Executor):
         if held_tokens <= 0:
             raise ValueError(f"No hay posición abierta en {order.mint} para vender")
 
-        atomic_qty = max(1, int(held_tokens * (10**token_decimals)))
+        sell_fraction = min(max(order.sell_fraction, 0.01), 1.0)
+        is_partial = sell_fraction < 0.9999
+        sell_qty = held_tokens * sell_fraction if is_partial else held_tokens
+
+        atomic_qty = max(1, int(sell_qty * (10**token_decimals)))
         try:
             quote_1 = order.quote or await self.get_quote(
                 order.mint,
@@ -250,10 +254,20 @@ class PaperExecutor(Executor):
 
         filled_price = worse_quote.price_sol * (1.0 - extra_slip)
         total_fees = net_fee_sol + worse_quote.fee_sol
-        gross_sol = held_tokens * filled_price
+        gross_sol = sell_qty * filled_price
         net_sol_received = max(0.0, gross_sol - total_fees)
-        cost_basis = self.entry_cost_sol.pop(order.mint, 0.0)
-        self.positions_tokens.pop(order.mint, None)
+
+        if is_partial:
+            total_cost = self.entry_cost_sol.get(order.mint, 0.0)
+            cost_basis = total_cost * sell_fraction
+            self.entry_cost_sol[order.mint] = max(0.0, total_cost - cost_basis)
+            self.positions_tokens[order.mint] = max(0.0, held_tokens - sell_qty)
+            trade_status = TradeStatus.PARTIAL
+        else:
+            cost_basis = self.entry_cost_sol.pop(order.mint, 0.0)
+            self.positions_tokens.pop(order.mint, None)
+            trade_status = TradeStatus.CLOSED
+
         self.cash_sol += net_sol_received
 
         pnl_sol = net_sol_received - cost_basis
@@ -269,10 +283,10 @@ class PaperExecutor(Executor):
             signal_id=order.signal_id,
             mint=order.mint,
             side=Side.SELL,
-            status=TradeStatus.CLOSED,
+            status=trade_status,
             strategy_name=order.strategy_name,
             reason=order.reason,
-            qty_tokens=held_tokens,
+            qty_tokens=sell_qty,
             amount_sol=net_sol_received,
             quoted_price_sol=quote_1.price_sol,
             filled_price_sol=filled_price,

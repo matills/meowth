@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 
 from meowth.config import Settings
 from meowth.models import OrderRequest, PipelineStage, Rejection, TokenCandidate
@@ -19,6 +19,9 @@ class PortfolioState:
     last_data_ts: datetime | None = None
     consecutive_rpc_errors: int = 0
     manually_paused: bool = False
+    entries_last_hour: int = 0
+    entries_today: int = 0
+    last_exit_by_mint: dict[str, datetime] = field(default_factory=dict)
 
     @property
     def drawdown_pct(self) -> float:
@@ -162,6 +165,38 @@ class RiskManager:
                         f"límite {self.settings.risk_max_price_impact_pct:.1%}"
                     ),
                 )
+
+        # Entry rate-limits & per-token cooldown
+        if portfolio.entries_last_hour >= self.settings.risk_max_entries_per_hour:
+            return RiskDecision(
+                approved=False,
+                reason=(
+                    f"RECHAZADA: límite horario de entradas alcanzado "
+                    f"({portfolio.entries_last_hour}/{self.settings.risk_max_entries_per_hour})"
+                ),
+            )
+        if portfolio.entries_today >= self.settings.risk_max_entries_per_day:
+            return RiskDecision(
+                approved=False,
+                reason=(
+                    f"RECHAZADA: límite diario de entradas alcanzado "
+                    f"({portfolio.entries_today}/{self.settings.risk_max_entries_per_day})"
+                ),
+            )
+        last_exit = portfolio.last_exit_by_mint.get(order.mint)
+        if (
+            last_exit is not None
+            and self.settings.risk_token_cooldown_hours > 0
+            and (current - last_exit) < timedelta(hours=self.settings.risk_token_cooldown_hours)
+        ):
+            elapsed_h = (current - last_exit).total_seconds() / 3600.0
+            return RiskDecision(
+                approved=False,
+                reason=(
+                    f"RECHAZADA: token en cooldown ({elapsed_h:.1f}h < "
+                    f"{self.settings.risk_token_cooldown_hours}h)"
+                ),
+            )
 
         # Position count & total exposure checks
         if portfolio.open_positions_count >= self.settings.risk_max_open_positions:

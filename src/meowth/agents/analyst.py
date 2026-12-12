@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 
@@ -29,10 +30,11 @@ class AnalystAssessment:
     rug_risk: str
     rationale: str
     used_llm: bool = True
+    skipped_no_change: bool = False
 
 
 class AnalystAgent:
-    """Evaluates candidate quality/sentiment via LLM, falling back to rules on budget cap."""
+    """Evaluates candidate quality/sentiment via LLM with no-change diffing & budget fallback."""
 
     def __init__(
         self,
@@ -44,6 +46,28 @@ class AnalystAgent:
         self.db = db
         self.llm = llm
         self.min_score = min_score
+        self._last_eval_by_mint: dict[str, tuple[str, AnalystAssessment]] = {}
+
+    @staticmethod
+    def _state_fingerprint(token: TokenCandidate, context_summary: str) -> str:
+        """Bucket objective state so idle/unchanged cycles skip redundant LLM calls."""
+        payload = {
+            "symbol": token.symbol,
+            "dex": token.dex,
+            "liq_bucket_k": round(token.liquidity_usd / 5_000.0),
+            "top_holder": round(token.top_holder_pct, 2)
+            if token.top_holder_pct is not None
+            else None,
+            "top10": round(token.top10_holders_pct, 2)
+            if token.top10_holders_pct is not None
+            else None,
+            "rugcheck": token.rugcheck_score,
+            "bundle": round(token.bundle_pct, 2) if token.bundle_pct is not None else None,
+            "smart_hits": token.smart_wallet_hits,
+            "context": context_summary.strip(),
+        }
+        raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
     async def evaluate_candidate(
         self,
@@ -60,6 +84,19 @@ class AnalystAgent:
                 used_llm=False,
             )
 
+        fingerprint = self._state_fingerprint(token, context_summary)
+        prev = self._last_eval_by_mint.get(token.mint)
+        if prev is not None and prev[0] == fingerprint:
+            cached_eval = prev[1]
+            return AnalystAssessment(
+                approved=cached_eval.approved,
+                score=cached_eval.score,
+                rug_risk=cached_eval.rug_risk,
+                rationale=f"no_change: {cached_eval.rationale}",
+                used_llm=False,
+                skipped_no_change=True,
+            )
+
         user_payload = {
             "mint": token.mint,
             "symbol": token.symbol,
@@ -67,6 +104,10 @@ class AnalystAgent:
             "dex": token.dex,
             "liquidity_usd": token.liquidity_usd,
             "top_holder_pct": token.top_holder_pct,
+            "top10_holders_pct": token.top10_holders_pct,
+            "rugcheck_score": token.rugcheck_score,
+            "bundle_pct": token.bundle_pct,
+            "smart_wallet_hits": token.smart_wallet_hits,
             "context": context_summary,
         }
 
@@ -117,10 +158,12 @@ class AnalystAgent:
                 )
             )
 
-        return AnalystAssessment(
+        result = AnalystAssessment(
             approved=approved,
             score=score,
             rug_risk=rug_risk,
             rationale=rationale,
             used_llm=True,
         )
+        self._last_eval_by_mint[token.mint] = (fingerprint, result)
+        return result
