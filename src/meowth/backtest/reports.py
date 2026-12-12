@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from meowth.backtest.engine import BacktestResult
+from meowth.backtest.engine import BacktestResult, SplitValidationReport
 
 
 def format_metrics_summary(result: BacktestResult, *, currency: str = "SOL") -> str:
@@ -21,6 +21,31 @@ def format_metrics_summary(result: BacktestResult, *, currency: str = "SOL") -> 
         f"Equity final: {m.final_equity_sol:.4f} {currency}\n"
         f"Gate A (backtest neto positivo con costos): {gate_label}"
     )
+
+
+def format_split_validation_report(
+    report: SplitValidationReport,
+    *,
+    currency: str = "SOL",
+) -> str:
+    lines = [
+        f"=== SPLIT 60/20/20 AUDIT — {report.strategy_name} ({currency}) ===",
+        (
+            f"Train: {report.train.metrics.net_return_pct:+.2%} "
+            f"({report.train.metrics.total_trades} trades) | "
+            f"Val: {report.validation.metrics.net_return_pct:+.2%} "
+            f"({report.validation.metrics.total_trades} trades) | "
+            f"Locked Test: {report.locked_test.metrics.net_return_pct:+.2%} "
+            f"({report.locked_test.metrics.total_trades} trades)"
+        ),
+    ]
+    for chk in report.checks:
+        mark = "OK" if chk.passed else "FAIL"
+        lines.append(f"  [{mark:4}] {chk.name:24} -> {chk.detail}")
+    val_label = "APROBADO" if report.passes_validation_gate else "BLOQUEADO"
+    test_label = "APROBADO" if report.passes_locked_test else "NO APROBADO"
+    lines.append(f"Gate Validación: {val_label} | Locked Test OOS: {test_label}")
+    return "\n".join(lines)
 
 
 def generate_quantstats_tearsheet(

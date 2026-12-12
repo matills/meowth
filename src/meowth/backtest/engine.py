@@ -61,6 +61,27 @@ class BacktestResult:
     equity_curve: list[tuple[datetime, float]] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class SplitGateCheck:
+    name: str
+    passed: bool
+    detail: str
+
+
+@dataclass(slots=True)
+class SplitValidationReport:
+    """Chronological Train / Validation / Locked-Test audit report (anti-overfitting gate)."""
+
+    strategy_name: str
+    train: BacktestResult
+    validation: BacktestResult
+    locked_test: BacktestResult
+    overfit_gap_pct: float
+    checks: list[SplitGateCheck] = field(default_factory=list)
+    passes_validation_gate: bool = False
+    passes_locked_test: bool = False
+
+
 def _compute_metrics(
     strategy_name: str,
     initial_capital: float,
@@ -331,3 +352,67 @@ class BacktestEngine:
             if len(oos_slice) >= 5:
                 results.append(self.run(strategy, mint, oos_slice))
         return results
+
+    def run_train_val_test_split(
+        self,
+        strategy: Strategy,
+        mint: str,
+        candles: Sequence[Candle],
+        *,
+        train_ratio: float = 0.60,
+        val_ratio: float = 0.20,
+        max_overfit_gap_pct: float = 0.05,
+        max_val_drawdown_pct: float = 0.20,
+        min_val_trades: int = 2,
+    ) -> SplitValidationReport:
+        """Split bars chronologically into 60/20/20 train/val/locked-test and audit overfitting."""
+        n = len(candles)
+        train_end = max(1, int(n * train_ratio))
+        val_end = max(train_end + 1, int(n * (train_ratio + val_ratio)))
+        train_slice = candles[:train_end]
+        val_slice = candles[train_end:val_end]
+        test_slice = candles[val_end:]
+
+        train_res = self.run(strategy, mint, train_slice)
+        val_res = self.run(strategy, mint, val_slice)
+        test_res = self.run(strategy, mint, test_slice)
+
+        overfit_gap = max(0.0, train_res.metrics.net_return_pct - val_res.metrics.net_return_pct)
+        checks = [
+            SplitGateCheck(
+                "positive_train_and_val",
+                train_res.metrics.net_return_pct > 0.0 and val_res.metrics.net_return_pct > 0.0,
+                (
+                    f"train={train_res.metrics.net_return_pct:+.2%}, "
+                    f"val={val_res.metrics.net_return_pct:+.2%}"
+                ),
+            ),
+            SplitGateCheck(
+                "overfit_gap",
+                overfit_gap <= max_overfit_gap_pct,
+                f"gap={overfit_gap:.2%} (max {max_overfit_gap_pct:.2%})",
+            ),
+            SplitGateCheck(
+                "val_max_drawdown",
+                val_res.metrics.max_drawdown_pct <= max_val_drawdown_pct,
+                f"val_dd={val_res.metrics.max_drawdown_pct:.2%} (max {max_val_drawdown_pct:.2%})",
+            ),
+            SplitGateCheck(
+                "val_min_trades",
+                val_res.metrics.total_trades >= min_val_trades,
+                f"val_trades={val_res.metrics.total_trades} (min {min_val_trades})",
+            ),
+        ]
+        passes_val = all(c.passed for c in checks)
+        passes_test = passes_val and test_res.metrics.net_return_pct > 0.0
+
+        return SplitValidationReport(
+            strategy_name=strategy.name,
+            train=train_res,
+            validation=val_res,
+            locked_test=test_res,
+            overfit_gap_pct=overfit_gap,
+            checks=checks,
+            passes_validation_gate=passes_val,
+            passes_locked_test=passes_test,
+        )
