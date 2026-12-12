@@ -20,27 +20,58 @@ def build_dashboard_payload(
 ) -> tuple[int, dict | list]:
     if path == "/api/status":
         approved = db.get_approved_tokens()
-        trades = db.get_recent_trades(limit=200)
+        trades = db.get_recent_trades(limit=500)
         equity = db.get_equity_curve(limit=2)
-        closed = [t for t in trades if t.get("status") == "CLOSED" and t.get("pnl_sol") is not None]
-        wins = sum(1 for t in closed if float(t["pnl_sol"] or 0.0) > 0)
-        losses = sum(1 for t in closed if float(t["pnl_sol"] or 0.0) <= 0)
+        currency = db.get_state("currency", "SOL") or "SOL"
+        realized = [
+            t
+            for t in trades
+            if t.get("status") in ("CLOSED", "PARTIAL") and t.get("pnl_sol") is not None
+        ]
+        wins = sum(1 for t in realized if float(t["pnl_sol"] or 0.0) > 0)
+        losses = sum(1 for t in realized if float(t["pnl_sol"] or 0.0) <= 0)
+        gross_pnl = sum(float(t["pnl_sol"] or 0.0) for t in realized)
         latest_eq = equity[-1] if equity else None
+        total_llm_spend_usd = db.get_total_llm_spend_usd()
+        ref_sol_usd = (
+            float(latest_eq["sol_price_usd"])
+            if latest_eq and float(latest_eq.get("sol_price_usd") or 0.0) > 0
+            else 150.0
+        )
+        llm_cost_unit = (
+            total_llm_spend_usd
+            if currency == "USD"
+            else (total_llm_spend_usd / max(ref_sol_usd, 1.0))
+        )
+        net_pnl_after_llm = gross_pnl - llm_cost_unit
         return HTTPStatus.OK, {
             "paused": db.get_state("manual_pause", "false") == "true",
-            "currency": db.get_state("currency", "SOL"),
+            "currency": currency,
             "market_label": db.get_state("market_label", "SOLANA"),
             "trades_count": db.count_rows("trades"),
             "wins": wins,
             "losses": losses,
-            "win_rate": (wins / len(closed)) if closed else 0.0,
+            "win_rate": (wins / len(realized)) if realized else 0.0,
+            "gross_pnl": gross_pnl,
+            "net_pnl_after_llm": net_pnl_after_llm,
             "equity_sol": float(latest_eq["total_equity_sol"]) if latest_eq else 10.0,
             "open_positions": int(latest_eq["open_positions"]) if latest_eq else 0,
             "rejections_count": db.count_rows("rejections"),
+            "post_mortems_count": db.count_rows("post_mortems"),
+            "adaptations_count": db.count_rows("adaptations"),
             "daily_llm_spend_usd": db.get_daily_llm_spend_usd(),
+            "total_llm_spend_usd": total_llm_spend_usd,
             "approved_mints": [t.mint for t in approved],
             "approved_tokens": [
-                {"mint": t.mint, "symbol": t.symbol, "dex": t.dex, "liquidity_usd": t.liquidity_usd}
+                {
+                    "mint": t.mint,
+                    "symbol": t.symbol,
+                    "dex": t.dex,
+                    "liquidity_usd": t.liquidity_usd,
+                    "rugcheck_score": t.rugcheck_score,
+                    "bundle_pct": t.bundle_pct,
+                    "smart_wallet_hits": t.smart_wallet_hits,
+                }
                 for t in approved
             ],
             "last_data_ts": db.get_state("last_data_ts"),
@@ -51,6 +82,25 @@ def build_dashboard_payload(
         return HTTPStatus.OK, db.get_recent_trades(limit=100)
     if path == "/api/rejections":
         return HTTPStatus.OK, db.get_recent_rejections(limit=100)
+    if path == "/api/post-mortems":
+        return HTTPStatus.OK, db.get_recent_post_mortems(limit=50)
+    if path == "/api/adaptations":
+        return HTTPStatus.OK, db.get_recent_adaptations(limit=50)
+    if path == "/api/audit":
+        mint = (query.get("mint") or [""])[0].strip()
+        if not mint:
+            return HTTPStatus.BAD_REQUEST, {"error": "Missing required query param: mint"}
+        token = db.get_token(mint)
+        snap = db.get_latest_position_snapshot(mint)
+        rejs = [r for r in db.get_recent_rejections(limit=200) if r.get("mint") == mint]
+        if token is None and not rejs:
+            return HTTPStatus.NOT_FOUND, {"error": f"Token not audited yet: {mint}"}
+        return HTTPStatus.OK, {
+            "mint": mint,
+            "token": token.model_dump(mode="json") if token is not None else None,
+            "latest_snapshot": snap.model_dump(mode="json") if snap is not None else None,
+            "rejections": rejs,
+        }
     if path == "/api/candles":
         mint = (query.get("mint") or [""])[0]
         timeframe = (query.get("timeframe") or ["5m"])[0]

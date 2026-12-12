@@ -345,14 +345,14 @@
               <div class="k-sub">graduados + watchlist</div>
             </div>
             <div class="mini-kpi k-pur">
-              <div class="k-lbl">SIZING / CAP</div>
-              <div class="k-val">2.0% eq</div>
-              <div class="k-sub">max slip 2.0% · max 5 pos</div>
+              <div class="k-lbl">PNL NETO (POST-API)</div>
+              <div class="k-val" id="m-net-pnl">+0.0000</div>
+              <div class="k-sub" id="m-postmortems">post-mortems: 0</div>
             </div>
             <div class="mini-kpi k-blu">
-              <div class="k-lbl">GASTO LLM HOY</div>
+              <div class="k-lbl">GASTO LLM (HOY / TOTAL)</div>
               <div class="k-val" id="m-llm">$0.0000</div>
-              <div class="k-sub">tope diario activo</div>
+              <div class="k-sub" id="m-llm-total">acumulado: $0.0000</div>
             </div>
           </div>
         </section>
@@ -449,7 +449,11 @@
 
       document.getElementById('m-rejections').textContent = status.rejections_count;
       document.getElementById('m-approved').textContent = (status.approved_mints || []).length;
+      const netPnl = Number(status.net_pnl_after_llm || 0);
+      document.getElementById('m-net-pnl').textContent = `${netPnl >= 0 ? '+' : ''}${netPnl.toFixed(4)} ${unit}`;
+      document.getElementById('m-postmortems').textContent = `post-mortems: ${status.post_mortems_count || 0}`;
       document.getElementById('m-llm').textContent = '$' + Number(status.daily_llm_spend_usd || 0).toFixed(4);
+      document.getElementById('m-llm-total').textContent = `acumulado: $${Number(status.total_llm_spend_usd || 0).toFixed(4)}`;
 
       document.getElementById('a-scout').textContent = `tokens aprobados: ${(status.approved_mints || []).length}`;
       document.getElementById('a-llm').textContent = `gasto hoy: $${Number(status.daily_llm_spend_usd || 0).toFixed(4)}`;
