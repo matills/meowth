@@ -963,3 +963,88 @@ def test_self_improver_adapts_on_losses_benches_strategy_and_recovers(
         )
     assert settings.risk_max_position_pct > reduced_pos
     assert settings.risk_max_position_pct <= 0.02
+
+
+async def test_bogus_candle_price_does_not_trigger_tp_or_inflate_equity(
+    settings: Settings, db: TradingDatabase
+) -> None:
+    now = datetime.now(UTC)
+    db.upsert_token(
+        TokenCandidate(
+            mint=VALID_MINT,
+            symbol="BOGUS",
+            liquidity_usd=120_000.0,
+            mint_authority_revoked=True,
+            freeze_authority_revoked=True,
+            created_at=now - timedelta(hours=6),
+            status="approved",
+        )
+    )
+    state = {"dex_price": 0.005}
+
+    def dex_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "chainId": "solana",
+                    "dexId": "raydium",
+                    "pairAddress": "PoolB",
+                    "baseToken": {"address": VALID_MINT, "symbol": "BOGUS", "name": "Bogus"},
+                    "priceUsd": "1.0",
+                    "priceNative": str(state["dex_price"]),
+                    "liquidity": {"usd": 120_000.0},
+                    "volume": {"h1": 50_000.0},
+                    "pairCreatedAt": int((now - timedelta(hours=6)).timestamp() * 1000),
+                }
+            ],
+        )
+
+    def jup_handler(request: httpx.Request) -> httpx.Response:
+        # Executable price is always a flat 0.005 SOL/token regardless of DexScreener glitches.
+        in_amt = int(request.url.params["amount"])
+        if request.url.params["inputMint"] == WSOL_MINT:
+            out = int((in_amt / 1e9) / 0.005 * 1e6)
+        else:
+            out = int((in_amt / 1e6) * 0.005 * 1e9)
+        return httpx.Response(
+            200,
+            json={"inAmount": str(in_amt), "outAmount": str(out), "priceImpactPct": "0.005"},
+        )
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(dex_handler)) as dex_http,
+        httpx.AsyncClient(transport=httpx.MockTransport(jup_handler)) as jup_http,
+    ):
+        dex = DexScreenerClient(client=dex_http)
+        jup = JupiterQuoteClient(client=jup_http)
+        executor = PaperExecutor(
+            settings=settings, db=db, jupiter=jup, confirm_delay_seconds=0.0, tx_failure_rate=0.0
+        )
+        engine = TradingEngine(
+            settings=settings,
+            db=db,
+            scout=ScoutAgent(
+                settings=settings,
+                db=db,
+                dexscreener=dex,
+                inspector=OnChainTokenInspector("https://rpc.test"),
+                jupiter=jup,
+            ),
+            analyst=AnalystAgent(db=db, llm=None),
+            ingestor=MarketDataIngestor(db=db, dexscreener=dex),
+            strategy=_BuyOnceStrategy(),
+            risk=RiskManager(settings),
+            executor=executor,
+        )
+        await engine.run_cycle(now=now)
+        assert executor.positions_tokens[VALID_MINT] > 0
+        init_tokens = executor.positions_tokens[VALID_MINT]
+
+        # DexScreener glitches to a 60x price; executable quote is unchanged.
+        state["dex_price"] = 0.30
+        s2 = await engine.run_cycle(now=now + timedelta(minutes=5))
+        assert s2.partial_exits == 0
+        assert executor.positions_tokens[VALID_MINT] == pytest.approx(init_tokens)
+        last_eq = db.get_equity_curve(limit=1)[-1]
+        assert last_eq["total_equity_sol"] < settings.paper_initial_capital_sol * 1.05

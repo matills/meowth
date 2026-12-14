@@ -300,6 +300,26 @@ class TradingEngine:
             tok_dec = tok.decimals if tok is not None else 6
             price = latest_prices.get(mint, meta.entry_price_sol)
             liq = latest_liq.get(mint, meta.entry_liquidity_usd)
+
+            # Validate the DexScreener candle price against an executable Jupiter sell quote.
+            # A bogus candle tick must never trigger take-profits or inflate mark-to-market equity.
+            price_verified = True
+            held_tokens = self.executor.positions_tokens.get(mint, 0.0)
+            if held_tokens > 0:
+                try:
+                    exit_quote = await self.executor.get_quote(
+                        mint,
+                        WSOL_MINT,
+                        max(1, int(held_tokens * (10**tok_dec))),
+                        input_decimals=tok_dec,
+                        output_decimals=9,
+                    )
+                    if exit_quote.price_sol > 0:
+                        qp = exit_quote.price_sol
+                        price = min(price, qp) if price > 0 else qp
+                        latest_prices[mint] = price
+                except JupiterQuoteError:
+                    price_verified = False
             meta.peak_price_sol = max(meta.peak_price_sol, price)
 
             exit_reason: str | None = None
@@ -356,6 +376,7 @@ class TradingEngine:
             # 3c. Scaled Take-Profit Ladder (TP1 -> partial 50%, TP2 -> partial 50% of remainder)
             if (
                 exit_reason is None
+                and price_verified
                 and not meta.tp1_taken
                 and gain_from_entry >= self.settings.risk_tp1_pct
             ):
@@ -384,6 +405,7 @@ class TradingEngine:
                     continue
             elif (
                 exit_reason is None
+                and price_verified
                 and meta.tp1_taken
                 and not meta.tp2_taken
                 and gain_from_entry >= self.settings.risk_tp2_pct
