@@ -96,12 +96,16 @@ class MeanReversionStrategy(Strategy):
         self,
         *,
         rsi_period: int = 14,
-        oversold: float = 28.0,
-        overbought: float = 68.0,
+        oversold: float = 26.0,
+        overbought: float = 72.0,
+        trend_ema: int = 50,
+        max_below_trend_pct: float = 0.015,
     ) -> None:
         self.rsi_period = rsi_period
         self.oversold = oversold
         self.overbought = overbought
+        self.trend_ema = trend_ema
+        self.max_below_trend_pct = max_below_trend_pct
 
     def evaluate(
         self,
@@ -119,12 +123,17 @@ class MeanReversionStrategy(Strategy):
         if prev_rsi is None or curr_rsi is None:
             return None
 
+        trend_period = min(self.trend_ema, len(closes) - 1)
+        trend = ema(closes, trend_period)
+
         prev = candles[-2]
         last = candles[-1]
         if not has_open_position:
-            # Require real reversal: prior bar oversold + current bar closes above prior close
+            # Require real reversal AND avoid catching falling knives far below EMA trend
+            not_falling_knife = last.close >= trend[-1] * (1.0 - self.max_below_trend_pct)
             rebounded = (
-                prev_rsi <= self.oversold
+                not_falling_knife
+                and prev_rsi <= self.oversold
                 and last.close > last.open
                 and last.close > prev.close
                 and curr_rsi > prev_rsi + 2.0
@@ -136,9 +145,9 @@ class MeanReversionStrategy(Strategy):
                     side=Side.BUY,
                     reason=(
                         f"Rebote confirmado RSI({self.rsi_period}): "
-                        f"{prev_rsi:.1f} -> {curr_rsi:.1f} sobre cierre previo"
+                        f"{prev_rsi:.1f} -> {curr_rsi:.1f} sobre cierre previo + EMA{trend_period}"
                     ),
-                    metadata={"prev_rsi": prev_rsi, "curr_rsi": curr_rsi},
+                    metadata={"prev_rsi": prev_rsi, "curr_rsi": curr_rsi, "ema_trend": trend[-1]},
                 )
         else:
             if curr_rsi >= self.overbought:
